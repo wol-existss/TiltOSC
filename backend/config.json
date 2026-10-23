@@ -4,6 +4,21 @@
     "use_digital_rstick": true,
     "invert_y_axis": true,
     "controller_enabled": true,
-    "wheel_angle_offset": 0.0,
-    "wheel_angle_scale": 1.0
+    "wheel_angle_offset": 0.0028305792855667367,
+    "wheel_angle_scale": 1.0,
+    "tilt_xy_mode": true,
+    "output_backend": "vjoy",
+    "invert_tilt_y": false,
+    "tilt_y_range_deg": 35.0,
+    "tilt_y_offset": -2.737858267450843,
+    "tilt_x_axes": [
+        "X",
+        "Z",
+        "RY"
+    ],
+    "tilt_y_axes": [
+        "Y",
+        "RX",
+        "RZ"
+    ]
 }
