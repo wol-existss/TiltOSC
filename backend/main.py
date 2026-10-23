@@ -26,6 +26,7 @@ master_debug = False
 debug_gravity = False
 debug_gyro = False
 debug_wheel = False
+debug_pitch = False
 debug_calibration = False
 debug_controller = False
 dispatcher_map = True # So that the gigantic field with the dispatcher mappings can be toggled
@@ -37,6 +38,7 @@ if master_debug:
     debug_gravity = True
     debug_gyro = True
     debug_wheel = True
+    debug_pitch = True
     debug_calibration = True
     debug_perhiperals = True
 
@@ -45,6 +47,7 @@ if ghost_mode:
     debug_gravity = False
     debug_gyro = False
     debug_wheel = False
+    debug_pitch = False
     debug_calibration = False
     debug_perhiperals = False
 
@@ -56,20 +59,13 @@ buffer_length = 100
 latest_gravity = np.zeros(3)
 latest_gyro = np.zeros(3)
 wheel_angle = 0.0
+pitch_deg = 0.0 # Smoothed pitch in degrees, only gets updated when tilt_xy_mode is on
 
 # Calibration
 calibrated_angle = 0.0
 
 # Gamepad
-gamepad = vg.VX360Gamepad()
-
-# Joystick
-joystick = vjoy.VJoyDevice(1)
-
-# Virtual perhiperal debug
-if debug_perhiperals:
-    print(gamepad)
-    print("joystick")
+gamepad = vg.VX360Gamepad() # Always created, the buttons, triggers and right stick use it regardless of which backend the tilt is on
 
 # Miscellaneous
 kill_flag = False
@@ -91,6 +87,13 @@ DEFAULT_CONFIG = {
     "controller_enabled": True,
     "wheel_angle_offset": 0.0,
     "wheel_angle_scale": 1.0,
+    "tilt_xy_mode": False,          # False is the legacy framework (X only), True is the new one (X and Y)
+    "output_backend": "xbox360",    # "xbox360" or "vjoy", only matters when tilt_xy_mode is True
+    "invert_tilt_y": False,         # Flip if tilting forward moves Y the wrong way
+    "tilt_y_range_deg": 35.0,       # Degrees of pitch for full Y, smaller is more sensitive
+    "tilt_y_offset": 0.0,           # Neutral pitch, set by the landscape calibration
+    "tilt_x_axes": ["X"],           # vJoy axes that all get the wheel value, e.g. ["X", "Z", "RX"]
+    "tilt_y_axes": ["Y"],           # vJoy axes that all get the pitch value, e.g. ["Y", "RY", "SL0"]
 }
 
 # Configuration load/save handlers
@@ -112,11 +115,22 @@ def load_config():
 def save_calibration():
     config["wheel_angle_offset"] = wheel_angle_offset
     config["wheel_angle_scale"] = wheel_angle_scale
+    config["tilt_y_offset"] = pitch_offset
 
     with open(CONFIG_PATH, "w") as file:
         json.dump(config, file, indent=4)
 
 config = load_config()
+
+# Add any keys an older config.json is missing, so the new options show up in the file
+config_changed = False
+for key, value in DEFAULT_CONFIG.items():
+    if key not in config:
+        config[key] = value
+        config_changed = True
+if config_changed:
+    with open(CONFIG_PATH, "w") as file:
+        json.dump(config, file, indent=4)
 
 # Settings loaded from config.json
 receive_port = config.get("receive_port", 4646) # .get to avoid weird errors where a perfectly good configuration would render itself unreadable.
@@ -128,6 +142,41 @@ controller_enabled = config.get("controller_enabled", True)
 # Wheel calibration
 wheel_angle_offset = config.get("wheel_angle_offset", 0.0)
 wheel_angle_scale = config.get("wheel_angle_scale", 1.0)
+
+# Tilt settings
+tilt_xy_mode = config.get("tilt_xy_mode", False)
+output_backend = str(config.get("output_backend", "xbox360")).lower() # .lower() so capitalization can't break it
+invert_tilt_y = config.get("invert_tilt_y", False)
+tilt_y_range_deg = max(1.0, float(config.get("tilt_y_range_deg", 35.0))) # Minimum of 1.0 to avoid dividing by zero
+pitch_offset = config.get("tilt_y_offset", 0.0)
+
+# Fall back to xbox360 if the backend isn't recognized
+if output_backend not in ("xbox360", "vjoy"):
+    print(f"Unknown output_backend '{output_backend}'. Falling back to xbox360.")
+    output_backend = "xbox360"
+
+# Joystick
+# Only grabs vJoy if something is actually going to use it, so xbox360 only setups don't need it installed
+# Legacy always uses it like before, the new framework only does if the backend is vjoy
+use_vjoy = (not tilt_xy_mode) or output_backend == "vjoy"
+joystick = vjoy.VJoyDevice(1) if use_vjoy else None
+
+# Turns axis names from the config ("X", "RZ", "SL0", etc.) into the actual vJoy axis constants
+def resolve_axes(names):
+    if isinstance(names, str): # A single name instead of a list works too
+        names = [names]
+    return [getattr(vjoy.HID_USAGE, name.upper()) for name in names] # A typo fails at startup with the bad name in the error, instead of halfway through using it
+
+# Which vJoy axes get the wheel (X) and the pitch (Y)
+# Only resolved when vJoy is in use, so a typo can't stop an xbox360 only setup from starting
+# Every axis in a list gets the exact same value, so one tilt can show up as several axes for X-Plane to assign
+tilt_x_axes = resolve_axes(config.get("tilt_x_axes", ["X"])) if use_vjoy else []
+tilt_y_axes = resolve_axes(config.get("tilt_y_axes", ["Y"])) if use_vjoy else []
+
+# Virtual perhiperal debug
+if debug_perhiperals:
+    print(gamepad)
+    print(joystick if use_vjoy else "joystick (vJoy not in use)")
 
 
 
@@ -166,6 +215,7 @@ def gyro_handler(address, *args):
     global wheel_angle
     global last_update_time
     global calibrated_angle
+    global pitch_deg
 
     latest_gyro = np.array(args)
 
@@ -186,33 +236,47 @@ def gyro_handler(address, *args):
     wheel_angle = 0.65 * (wheel_angle + (gyro_z * delta / math.pi)) + 0.35 * accel_wheel_angle
     wheel_angle = ((wheel_angle + 1.0) % 2.0) - 1.0
 
+    # Pitch angle calculation math
+    if tilt_xy_mode: # Skipped in legacy so it does the same work as before
+        raw_pitch = math.degrees(math.atan2(gz, math.hypot(gx, gy))) # hypot of gx and gy so that steering doesn't leak into the pitch
+        pitch_deg = 0.8 * pitch_deg + 0.2 * raw_pitch # Smoothing so the Y axis doesn't jitter
+
     # Debug
     gyro_frames += 1
-    if gyro_frames >= buffer_length and debug_wheel:
+    if gyro_frames >= buffer_length and (debug_wheel or debug_pitch):
         gyro_frames = 0
-        print(f"wheel_angle: {wheel_angle}")
+        if debug_wheel:
+            print(f"wheel_angle: {wheel_angle}")
+        if debug_pitch:
+            print(f"pitch_deg: {pitch_deg}")
 
     # Offset logic
     calibrated_angle = (wheel_angle - wheel_angle_offset) * wheel_angle_scale
     calibrated_angle = max(-1.0, min(1.0, calibrated_angle))  # Clamped due to scale functionality potentially resulting in exceedance of ±1.0
 
-    set_vjoy_wheel(calibrated_angle)
+    # Pitch offset logic
+    tilt_y = None # Stays None in legacy, output_tilt reads that as no Y axis
+    if tilt_xy_mode:
+        tilt_y = (pitch_deg - pitch_offset) / tilt_y_range_deg
+        tilt_y = max(-1.0, min(1.0, tilt_y))  # Clamped, same reason as the wheel
+        if invert_tilt_y:
+            tilt_y = -tilt_y  # Separate from invert_y_axis, that one is only for the digital sticks
 
-    # Gamepad output
-    if not use_digital_lstick:
-        gamepad.left_joystick_float(x_value_float=calibrated_angle, y_value_float=0.0)
-        if controller_enabled:
-            gamepad.update()
+    output_tilt(calibrated_angle, tilt_y) # Send it to whichever backend is selected
 
 # Calibration handlers
 def landscape_handler(address, *args):
     global wheel_angle_offset
+    global pitch_offset
     wheel_angle_offset = wheel_angle
+
+    if tilt_xy_mode:
+        pitch_offset = pitch_deg # Landscape is neutral, so the current pitch is neutral too
 
     save_calibration()
 
     if debug_calibration:
-        print(f"landscape_handler: {wheel_angle_offset}")
+        print(f"landscape_handler: {wheel_angle_offset}, pitch offset: {pitch_offset}")
 
 
 def cw_handler(address, *args):
@@ -230,9 +294,11 @@ def cw_handler(address, *args):
 def reset_calibration(address, *args):
     global wheel_angle_offset
     global wheel_angle_scale
+    global pitch_offset
 
     wheel_angle_offset = 0.0
     wheel_angle_scale = 1.0
+    pitch_offset = 0.0
 
     save_calibration()
 
@@ -304,6 +370,8 @@ def quit_app(icon, item):
 
 def restart_backend(icon, item):
     icon.stop() # Clean tray shutdown
+    server.shutdown() # Stop serve_forever so its loop exits
+    server.server_close() # Let go of the port before the new copy starts, otherwise it can fail to bind
     python = sys.executable # Current running path
     os.execl(python, python, *sys.argv) # Ensure compatability regardless of compilation state.
 
@@ -312,17 +380,44 @@ VJOY_AXIS_MIN = 0x0001
 VJOY_AXIS_MAX = 0x8000
 VJOY_AXIS_CENTER = 0x4000
 
-def set_vjoy_wheel(value):
-    value = max(-1, min(1.0, value)) # Normalize the wheel value to +-1w
+def to_vjoy(value):
+    value = max(-1.0, min(1.0, value)) # Normalize the value to +-1
 
     # Give vjoy the ability to read the data meaningfully
-    vjoy_value = int(
+    raw = int(
         VJOY_AXIS_CENTER +
         value * (VJOY_AXIS_MAX - VJOY_AXIS_CENTER)
 
     )
 
-    joystick.set_axis(vjoy.HID_USAGE.X, vjoy_value) # 'Save' the current value to the joystic(k) variable
+    return max(VJOY_AXIS_MIN, raw) # Full left comes out as 0, which is under vjoy's minimum of 1
+
+def set_vjoy_axes(x, y=None): # Y is optional, legacy never sends one
+    for axis in tilt_x_axes: # Every axis in the list gets the same wheel value
+        joystick.set_axis(axis, to_vjoy(x)) # 'Save' the current value to the joystic(k) variable
+    if y is not None:
+        for axis in tilt_y_axes: # Same for pitch
+            joystick.set_axis(axis, to_vjoy(y)) # Every axis used has to be enabled in vJoyConf or this does nothing
+
+# Decides where the tilt output goes
+# x is the calibrated wheel angle, y is the calibrated pitch (None when tilt_xy_mode is off)
+def output_tilt(x, y):
+    if not tilt_xy_mode:
+        # Legacy framework, same as it always was
+        set_vjoy_axes(x)
+        if not use_digital_lstick:
+            gamepad.left_joystick_float(x_value_float=x, y_value_float=0.0)
+            if controller_enabled:
+                gamepad.update()
+    elif output_backend == "vjoy":
+        # New framework on vJoy, X and Y both go to vJoy and the Xbox pad doesn't get touched
+        set_vjoy_axes(x, y)
+    else:
+        # New framework on xbox360, X and Y both go to the left stick
+        if not use_digital_lstick: # Digital lstick wins if it's enabled, so they don't fight over the same stick
+            gamepad.left_joystick_float(x_value_float=x, y_value_float=y)
+            if controller_enabled:
+                gamepad.update()
 
 # System tray server...?
 tray_image = Image.open(os.path.join(CONFIG_DIR, "icon.ico"))
@@ -356,7 +451,7 @@ if dispatcher_map:
     dispatcher.map("/lb", controller_button_handler)
     dispatcher.map("/rb", controller_button_handler)
 
-# Cluster buttons
+    # Cluster buttons
     dispatcher.map("/y_button", controller_button_handler)
     dispatcher.map("/x_button", controller_button_handler)
     dispatcher.map("/b_button", controller_button_handler)
