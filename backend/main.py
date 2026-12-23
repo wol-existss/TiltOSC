@@ -8,6 +8,7 @@ import vgamepad as vg
 # Other perhiperals
 import pyvjoystick
 from pyvjoystick import vjoy
+from wheel_filter import WheelAngleKalmanFilter
 # vjoystick particulates
 vjoy_value = 0.0
 # System Tray (windows only)
@@ -70,7 +71,8 @@ gamepad = vg.VX360Gamepad() # Always created, the buttons, triggers and right st
 # Miscellaneous
 kill_flag = False
 
-last_update_time = time.time()
+last_update_time = time.monotonic()
+wheel_angle_filter = WheelAngleKalmanFilter()
 
 # Configuration
 if getattr(sys, 'frozen', False):           # Ensure that the configuration file can be found in the compiled executable
@@ -220,7 +222,7 @@ def gyro_handler(address, *args):
     latest_gyro = np.array(args)
 
     # Timer
-    now = time.time()
+    now = time.monotonic()
     delta = now - last_update_time
     last_update_time = now
 
@@ -229,12 +231,10 @@ def gyro_handler(address, *args):
     gyro_z = latest_gyro[2]
 
     # Wheel angle calculation math
-    accel_wheel_angle = (math.atan2(gy, gx) / math.pi + 0.5)
-    accel_wheel_angle = ((accel_wheel_angle + 1.0) % 2.0) - 1.0
-
-    ## Wheel output filter
-    wheel_angle = 0.65 * (wheel_angle + (gyro_z * delta / math.pi)) + 0.35 * accel_wheel_angle
-    wheel_angle = ((wheel_angle + 1.0) % 2.0) - 1.0
+    accel_wheel_angle = wheel_angle_filter.gravity_angle(gx, gy, gz)
+    filtered_angle = wheel_angle_filter.update(gyro_z, delta, accel_wheel_angle)
+    if filtered_angle is not None:
+        wheel_angle = filtered_angle
 
     # Pitch angle calculation math
     if tilt_xy_mode: # Skipped in legacy so it does the same work as before
@@ -268,12 +268,30 @@ def gyro_handler(address, *args):
 def landscape_handler(address, *args):
     global wheel_angle_offset
     global pitch_offset
-    wheel_angle_offset = wheel_angle
+    global pitch_deg
+    global wheel_angle
+    global calibrated_angle
 
+    gravity_angle = wheel_angle_filter.gravity_angle(*latest_gravity)
+    if gravity_angle is None:
+        print(
+            "Calibration not applied: tilt the tablet enough for gravity to "
+            "provide a stable steering angle, then calibrate again."
+        )
+        return
+
+    wheel_angle = wheel_angle_filter.angle_for_gravity(gravity_angle)
+    wheel_angle_filter.align_to_gravity(gravity_angle, wheel_angle)
+    wheel_angle_offset = wheel_angle
     if tilt_xy_mode:
-        pitch_offset = pitch_deg # Landscape is neutral, so the current pitch is neutral too
+        pitch_deg = math.degrees(
+            math.atan2(latest_gravity[2], math.hypot(*latest_gravity[:2]))
+        )
+        pitch_offset = pitch_deg
 
     save_calibration()
+    calibrated_angle = 0.0
+    output_tilt(0.0, 0.0 if tilt_xy_mode else None)
 
     if debug_calibration:
         print(f"landscape_handler: {wheel_angle_offset}, pitch offset: {pitch_offset}")
